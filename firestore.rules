@@ -1,0 +1,131 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function userDoc(uid) {
+      return get(/databases/$(database)/documents/users/$(uid));
+    }
+
+    function isAdmin() {
+      return signedIn()
+        && userDoc(request.auth.uid).exists()
+        && userDoc(request.auth.uid).data.role == 'admin'
+        && userDoc(request.auth.uid).data.status == 'active';
+    }
+
+    function hasRole(role) {
+      return signedIn()
+        && userDoc(request.auth.uid).exists()
+        && userDoc(request.auth.uid).data.role == role
+        && userDoc(request.auth.uid).data.status == 'active';
+    }
+
+    function ownsUserRecord() {
+      return signedIn() && resource.data.userId == request.auth.uid;
+    }
+
+    // User profiles: public self-registration is limited to patient/volunteer.
+    // Users cannot grant themselves privileged roles or reactivate accounts.
+    match /users/{uid} {
+      allow create: if signedIn()
+        && request.auth.uid == uid
+        && request.resource.data.uid == uid
+        && request.resource.data.role in ['patient', 'volunteer']
+        && request.resource.data.status == 'active'
+        && request.resource.data.keys().hasOnly([
+          'uid', 'name', 'email', 'phone', 'role', 'status', 'createdAt'
+        ]);
+
+      allow read: if signedIn() && (request.auth.uid == uid || isAdmin());
+
+      allow update: if isAdmin() || (
+        signedIn()
+        && request.auth.uid == uid
+        && request.resource.data.uid == resource.data.uid
+        && request.resource.data.role == resource.data.role
+        && request.resource.data.status == resource.data.status
+        && request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(['name', 'phone', 'updatedAt'])
+      );
+
+      allow delete: if isAdmin();
+    }
+
+    // Existing medicine reference library. Keep existing documents intact.
+    // Signed-in users may read; only an active administrator may write.
+    match /drugs/{drugId} {
+      allow read: if signedIn();
+      allow create, update, delete: if isAdmin();
+    }
+
+    // Pharmacy listings are readable by signed-in users. A pharmacist may
+    // manage only listings bearing their own pharmacyId (their Auth UID).
+    match /inventory/{itemId} {
+      allow read: if signedIn();
+      allow create: if hasRole('pharmacist')
+        && request.resource.data.pharmacyId == request.auth.uid
+        && request.resource.data.keys().hasAll(['pharmacyId', 'medicine', 'updatedAt']);
+      allow update: if isAdmin() || (
+        hasRole('pharmacist')
+        && resource.data.pharmacyId == request.auth.uid
+        && request.resource.data.pharmacyId == resource.data.pharmacyId
+      );
+      allow delete: if isAdmin() || (
+        hasRole('pharmacist') && resource.data.pharmacyId == request.auth.uid
+      );
+    }
+
+    // Patient requests are private to the patient and administrators.
+    // Pharmacist access must wait until requests are explicitly assigned to a
+    // pharmacy; broad access to all patient requests is intentionally denied.
+    match /medicineRequests/{requestId} {
+      allow create: if hasRole('patient')
+        && request.resource.data.patientId == request.auth.uid
+        && request.resource.data.status == 'submitted'
+        && request.resource.data.keys().hasAll(['patientId', 'medicine', 'status']);
+      allow read: if isAdmin() || (
+        signedIn() && resource.data.patientId == request.auth.uid
+      );
+      allow update, delete: if isAdmin();
+    }
+
+    match /reminders/{reminderId} {
+      allow create: if hasRole('patient')
+        && request.resource.data.userId == request.auth.uid;
+      allow read, delete: if ownsUserRecord();
+      allow update: if ownsUserRecord()
+        && request.resource.data.userId == resource.data.userId;
+    }
+
+    match /healthRecords/{recordId} {
+      allow create: if hasRole('patient')
+        && request.resource.data.userId == request.auth.uid;
+      allow read, delete: if ownsUserRecord();
+      allow update: if ownsUserRecord()
+        && request.resource.data.userId == resource.data.userId;
+    }
+
+    match /providerDirectory/{providerId} {
+      allow read: if signedIn() && resource.data.approved == true;
+      allow create, update, delete: if isAdmin();
+    }
+
+    match /providerApplications/{applicationId} {
+      allow create: if signedIn()
+        && request.resource.data.userId == request.auth.uid
+        && request.resource.data.status == 'pending';
+      allow read: if isAdmin() || (
+        signedIn() && resource.data.userId == request.auth.uid
+      );
+      allow update, delete: if isAdmin();
+    }
+
+    // Deny access to every collection not explicitly listed above.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
