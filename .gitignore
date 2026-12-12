@@ -1,2 +1,13 @@
 node_modules
 .DS_Store
+.env
+
+node_modules/
+dist/
+recovery/
+.env
+.env.*
+!.env.example
+*.swp
+firebase-debug.log
+package-lock.json
